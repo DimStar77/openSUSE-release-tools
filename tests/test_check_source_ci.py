@@ -308,7 +308,7 @@ def test_check_ci_worktree(checker):
     with tempfile.TemporaryDirectory() as repo_dir:
         setup_git_repo(repo_dir, base_fixture='blowfish', branch='factory')
 
-        # Copy valid patch and changes into working tree without committing
+        # Copy valid patch and changes into working tree without staging/committing
         for item in os.listdir(os.path.join(FIXTURES, 'blowfish-with-patch-changes')):
             s = os.path.join(FIXTURES, 'blowfish-with-patch-changes', item)
             d = os.path.join(repo_dir, item)
@@ -319,8 +319,6 @@ def test_check_ci_worktree(checker):
             else:
                 shutil.copy(s, d)
 
-        # Stage files so git ls-files sees them
-        subprocess.run(['git', '-C', repo_dir, 'add', '.'], check=True)
-
+        # Verify check_ci in worktree mode includes untracked files without git add
         res = checker.check_ci(repo_dir=repo_dir, base_rev='factory', use_worktree=True, package_name='blowfish')
         assert res is True

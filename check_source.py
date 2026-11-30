@@ -1082,16 +1082,16 @@ class CheckSource(ReviewBot.ReviewBot):
 
             # Extract head revision files
             if use_worktree:
-                res = self._git_run(repo_path, ['ls-files'])
+                res = self._git_run(repo_path, ['ls-files', '-c', '-o', '--exclude-standard'])
                 if res.returncode != 0:
-                    self.logger.error("Failed to list tracked files in worktree.")
+                    self.logger.error("Failed to list files in worktree.")
                     return False
                 for relpath in res.stdout.decode('utf-8').splitlines():
                     src = os.path.join(repo_path, relpath)
                     dst = os.path.join(target_new, relpath)
                     if os.path.exists(src):
                         os.makedirs(os.path.dirname(dst), exist_ok=True)
-                        shutil.copy2(src, dst)
+                        shutil.copy(src, dst)
             else:
                 head_commit = self._resolve_git_commit(repo_path, head_rev) or head_rev
                 p1 = subprocess.Popen(['git', '-c', 'safe.directory=*', '-C', repo_path, 'archive', head_commit],
