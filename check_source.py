@@ -788,7 +788,10 @@ class CheckSource(ReviewBot.ReviewBot):
                 continue
             res = subprocess.run([script, '--batchmode', directory, old], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if res.returncode:
-                text = "Source validator failed. Try \"osc service runall source_validator\"\n"
+                if self.platform_type == "OBS":
+                    text = "Source validator failed. Try \"osc service runall source_validator\"\n"
+                else:
+                    text = "Source validator failed:\n"
                 text += res.stdout.decode('utf-8')
                 self.review_messages['declined'] = text
                 return False
@@ -809,8 +812,11 @@ class CheckSource(ReviewBot.ReviewBot):
             res = subprocess.run(["/usr/lib/obs/service/download_files", "--enforceupstream",
                                   "yes", "--enforcelocal", "yes", "--outdir", tmpdir], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if res.returncode:
-                review_message = "Source URLs are not valid. Try `osc service runall download_files`.\n" + \
-                    res.stdout.decode('utf-8')
+                if self.platform_type == "OBS":
+                    prefix = "Source URLs are not valid. Try `osc service runall download_files`.\n"
+                else:
+                    prefix = "Source URLs are not valid:\n"
+                review_message = prefix + res.stdout.decode('utf-8')
                 if self.platform_type == "OBS":
                     self.review_messages["new"] = review_message
                 else:
