@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Optional, Set
+from typing import Optional, Set, Tuple
 from cmdln import CmdlnOptionParser
 
 from lxml import etree as ET
@@ -43,6 +43,17 @@ class CheckSource(ReviewBot.ReviewBot):
         self.request_default_return = True
 
         self.skip_add_reviews = False
+
+    def _init_platform(self, platform_type):
+        if platform_type == "GITEA" and "GITEA_ACCESS_TOKEN" not in os.environ:
+            os.environ['GITEA_ACCESS_TOKEN'] = 'dummy'
+            try:
+                super()._init_platform(platform_type)
+            finally:
+                if os.environ.get('GITEA_ACCESS_TOKEN') == 'dummy':
+                    del os.environ['GITEA_ACCESS_TOKEN']
+        else:
+            super()._init_platform(platform_type)
 
     def target_project_config(self, project: str) -> None:
         # Load project config and allow for remote entries.
@@ -97,19 +108,88 @@ class CheckSource(ReviewBot.ReviewBot):
     def git_normalize(self, name):
         return name.replace('+', '_')
 
+    def _extract_spec_name_version(self, spec_path: str) -> Tuple[Optional[str], Optional[str]]:
+        name = None
+        version = None
+        macros = {}
+
+        try:
+            with open(spec_path, 'r', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    m_def = re.match(r'^\s*%(?:define|global)\s+(\w+)\s+(.+)$', line)
+                    if m_def:
+                        macros[m_def.group(1)] = m_def.group(2).strip()
+
+                    if name is None:
+                        m_name = re.match(r'^\s*Name\s*:\s*(\S+)', line, re.IGNORECASE)
+                        if m_name:
+                            raw = m_name.group(1).strip()
+                            for k, v in macros.items():
+                                raw = raw.replace(f'%{{{k}}}', v).replace(f'%{k}', v)
+                            name = raw
+
+                    if version is None:
+                        m_ver = re.match(r'^\s*Version\s*:\s*(\S+)', line, re.IGNORECASE)
+                        if m_ver:
+                            raw = m_ver.group(1).strip()
+                            for k, v in macros.items():
+                                raw = raw.replace(f'%{{{k}}}', v).replace(f'%{k}', v)
+                            version = raw
+
+                    if name and version and '%' not in name:
+                        break
+        except OSError as e:
+            self.logger.error(f"Cannot read spec file {spec_path}: {e}")
+
+        # If name still contains unexpanded macros, fallback to rpm module if available
+        if name and '%' in name:
+            try:
+                import rpm
+                spec = rpm.spec(spec_path)
+                name = spec.sourceHeader[rpm.RPMTAG_NAME]
+                version = spec.sourceHeader[rpm.RPMTAG_VERSION]
+            except Exception:
+                pass
+
+        return name, version
+
+    def package_source_parse_local(self, directory: str, target_package: Optional[str] = None) -> dict:
+        ret = {'name': target_package, 'version': None, 'filename': None}
+
+        if os.path.exists(os.path.join(directory, '_preinstallimage')):
+            return {'name': 'preinstallimage', 'filename': '_preinstallimage', 'version': None}
+
+        for special in ['Dockerfile', 'mkosi.conf']:
+            if os.path.exists(os.path.join(directory, special)):
+                return {'name': target_package, 'filename': special, 'version': None}
+
+        kiwi_files = glob.glob(os.path.join(directory, '*.kiwi'))
+        if kiwi_files:
+            return {'name': target_package, 'filename': os.path.basename(kiwi_files[0]), 'version': None}
+
+        specs = glob.glob(os.path.join(directory, '*.spec'))
+        if not specs:
+            return ret
+
+        spec_file = None
+        if target_package:
+            expected_spec = os.path.join(directory, f"{target_package}.spec")
+            if os.path.exists(expected_spec):
+                spec_file = expected_spec
+
+        if not spec_file:
+            spec_file = specs[0]
+
+        ret['filename'] = os.path.basename(spec_file)
+        name, version = self._extract_spec_name_version(spec_file)
+        ret['name'] = name or target_package
+        ret['version'] = version
+        return ret
+
     def package_source_parse(self, project, package, revision=None, target_package=None):
-        # XXX should we refactor this out?
         if self.platform_type == "OBS":
             return self._package_source_parse_obs(project, package, revision, target_package)
-        else:
-            # TODO source_info API is not available on Gitea.
-            # This is a temporary mock, need to implement a better one
-            self.logger.warning("package_source_parse() is currently mocked on this platform.")
-            return {
-                "name": target_package,
-                "revision": revision, "filename":
-                f"{target_package}.spec"
-            }
+        return self.package_source_parse_local(package, target_package)
 
     def _package_source_parse_obs(self, project, package, revision=None, target_package=None):
         ret = self._package_source_parse(project, package, revision)
