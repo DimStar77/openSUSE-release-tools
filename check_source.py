@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 from typing import Optional, Set, Tuple
+import json
+import cmdln
 from cmdln import CmdlnOptionParser
 
 from lxml import etree as ET
@@ -905,6 +907,221 @@ class CheckSource(ReviewBot.ReviewBot):
                 ret.add(os.path.basename(file))
         return ret
 
+    def _git_run(self, repo_dir: str, args: list) -> subprocess.CompletedProcess:
+        cmd = ['git', '-c', 'safe.directory=*', '-C', repo_dir] + args
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _resolve_git_commit(self, repo_dir: str, rev: str) -> Optional[str]:
+        # 1. Try direct revision
+        res = self._git_run(repo_dir, ['rev-parse', '--verify', f'{rev}^{{commit}}'])
+        if res.returncode == 0:
+            return res.stdout.decode('utf-8').strip()
+
+        # 2. Try origin/<rev>
+        res = self._git_run(repo_dir, ['rev-parse', '--verify', f'origin/{rev}^{{commit}}'])
+        if res.returncode == 0:
+            return res.stdout.decode('utf-8').strip()
+
+        # 3. Try fetching from origin
+        self.logger.info(f"Attempting to fetch '{rev}' from origin...")
+        self._git_run(repo_dir, ['fetch', 'origin', rev])
+
+        res = self._git_run(repo_dir, ['rev-parse', '--verify', f'{rev}^{{commit}}'])
+        if res.returncode == 0:
+            return res.stdout.decode('utf-8').strip()
+
+        res = self._git_run(repo_dir, ['rev-parse', '--verify', 'FETCH_HEAD^{commit}'])
+        if res.returncode == 0:
+            return res.stdout.decode('utf-8').strip()
+
+        return None
+
+    def _detect_ci_parameters(self, repo_dir: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Auto-detect (base_rev, head_rev, package_name) from CI environment or git repository."""
+        base_rev = None
+        head_rev = None
+        package_name = None
+
+        # 1. Check Gitea / GitHub Actions event payload
+        event_path = os.environ.get('GITHUB_EVENT_PATH')
+        if event_path and os.path.exists(event_path):
+            try:
+                with open(event_path, 'r', encoding='utf-8') as f:
+                    event = json.load(f)
+                pr = event.get('pull_request')
+                if pr:
+                    base_rev = pr.get('base', {}).get('sha') or pr.get('base', {}).get('ref')
+                    head_rev = pr.get('head', {}).get('sha') or pr.get('head', {}).get('ref')
+                repo_info = event.get('repository')
+                if repo_info:
+                    package_name = repo_info.get('name')
+            except Exception as e:
+                self.logger.debug(f"Could not parse GITHUB_EVENT_PATH: {e}")
+
+        # 2. Check environment variables
+        if not base_rev:
+            base_rev = os.environ.get('GITHUB_BASE_REF') or os.environ.get('GITEA_BASE_REF')
+
+        if not head_rev:
+            head_rev = os.environ.get('GITHUB_HEAD_REF') or os.environ.get('GITEA_HEAD_REF') or 'HEAD'
+
+        # 3. Fallback base branch detection
+        if not base_rev:
+            head_commit = self._resolve_git_commit(repo_dir, head_rev)
+            for candidate in ['origin/factory', 'factory', 'origin/master', 'master', 'origin/main', 'main']:
+                commit = self._resolve_git_commit(repo_dir, candidate)
+                if commit:
+                    if head_commit and commit == head_commit:
+                        # HEAD is at the tip of the candidate branch
+                        res_parent = self._git_run(repo_dir, ['rev-parse', '--verify', f'{head_rev}~1^{{commit}}'])
+                        if res_parent.returncode == 0:
+                            base_rev = res_parent.stdout.decode('utf-8').strip()
+                        else:
+                            base_rev = None
+                        break
+
+                    res = self._git_run(repo_dir, ['merge-base', head_rev, candidate])
+                    if res.returncode == 0:
+                        base_rev = res.stdout.decode('utf-8').strip()
+                    else:
+                        base_rev = candidate
+                    break
+
+        # 4. Fallback package name detection
+        if not package_name:
+            specs = glob.glob(os.path.join(repo_dir, '*.spec'))
+            if len(specs) == 1:
+                package_name = os.path.splitext(os.path.basename(specs[0]))[0]
+            elif len(specs) > 1:
+                repo_base = os.path.basename(os.path.abspath(repo_dir))
+                matching = [s for s in specs if os.path.splitext(os.path.basename(s))[0] == repo_base]
+                if matching:
+                    package_name = repo_base
+                else:
+                    package_name = os.path.splitext(os.path.basename(sorted(specs)[0]))[0]
+            else:
+                package_name = os.path.basename(os.path.abspath(repo_dir))
+
+        return base_rev, head_rev, package_name
+
+    def check_ci(
+            self,
+            repo_dir: str = '.',
+            base_rev: Optional[str] = None,
+            head_rev: Optional[str] = None,
+            package_name: Optional[str] = None,
+            use_worktree: bool = False,
+            old_dir: Optional[str] = None,
+            new_dir: Optional[str] = None
+    ) -> bool:
+        """Validate package changes in a CI environment or local checkout."""
+        # Direct directory comparison mode (e.g. for testing)
+        if old_dir is not None and new_dir is not None:
+            pkg = package_name or os.path.basename(os.path.abspath(new_dir))
+            old_cwd = os.getcwd()
+            try:
+                parent = os.path.dirname(os.path.abspath(new_dir))
+                os.chdir(parent)
+                success = self.check_package_sources(old_dir, new_dir, pkg)
+            finally:
+                os.chdir(old_cwd)
+
+            if not success:
+                decline_msg = self.review_messages.get('declined', 'Check source validation failed.')
+                self.logger.error(f"Check source failed:\n{decline_msg}")
+                return False
+            self.logger.info("Check source succeeded.")
+            return True
+
+        repo_path = os.path.abspath(repo_dir)
+
+        # Validate git repository
+        res = self._git_run(repo_path, ['rev-parse', '--git-dir'])
+        if res.returncode != 0:
+            self.logger.error(f"'{repo_path}' is not a git repository.")
+            return False
+
+        # Auto-detect missing parameters
+        detected_base, detected_head, detected_pkg = self._detect_ci_parameters(repo_path)
+        base_rev = base_rev or detected_base
+        head_rev = head_rev or detected_head or 'HEAD'
+        package_name = package_name or detected_pkg
+
+        if not package_name:
+            self.logger.error("Could not determine package name. Specify --package <name>.")
+            return False
+
+        self.logger.info(f"Checking package '{package_name}' in '{repo_path}'")
+        self.logger.info(f"Target (base) rev: {base_rev or '(none - new package)'}, Source (head) rev: {head_rev}")
+
+        base_commit = None
+        if base_rev:
+            base_commit = self._resolve_git_commit(repo_path, base_rev)
+            if not base_commit:
+                self.logger.warning(f"Could not resolve base revision '{base_rev}'. Treating as new package.")
+
+        with tempfile.TemporaryDirectory(prefix=f'check_source_ci_{package_name}_') as copath:
+            target_old = os.path.join(copath, '_old')
+            target_new = os.path.join(copath, package_name)
+            os.makedirs(target_old, exist_ok=True)
+            os.makedirs(target_new, exist_ok=True)
+
+            # Extract base revision files
+            if base_commit:
+                p1 = subprocess.Popen(['git', '-c', 'safe.directory=*', '-C', repo_path, 'archive', base_commit],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                p2 = subprocess.Popen(['tar', '-x', '-C', target_old], stdin=p1.stdout, stderr=subprocess.PIPE)
+                p1.stdout.close()
+                _, tar_err = p2.communicate()
+                p1.wait()
+                if p1.returncode != 0 or p2.returncode != 0:
+                    self.logger.error(f"Failed to archive base revision {base_commit}")
+                    return False
+                for i in ['.github', '.gitea', '.git']:
+                    shutil.rmtree(os.path.join(target_old, i), ignore_errors=True)
+
+            # Extract head revision files
+            if use_worktree:
+                res = self._git_run(repo_path, ['ls-files'])
+                if res.returncode != 0:
+                    self.logger.error("Failed to list tracked files in worktree.")
+                    return False
+                for relpath in res.stdout.decode('utf-8').splitlines():
+                    src = os.path.join(repo_path, relpath)
+                    dst = os.path.join(target_new, relpath)
+                    if os.path.exists(src):
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        shutil.copy2(src, dst)
+            else:
+                head_commit = self._resolve_git_commit(repo_path, head_rev) or head_rev
+                p1 = subprocess.Popen(['git', '-c', 'safe.directory=*', '-C', repo_path, 'archive', head_commit],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                p2 = subprocess.Popen(['tar', '-x', '-C', target_new], stdin=p1.stdout, stderr=subprocess.PIPE)
+                p1.stdout.close()
+                _, tar_err = p2.communicate()
+                p1.wait()
+                if p1.returncode != 0 or p2.returncode != 0:
+                    self.logger.error(f"Failed to archive head revision {head_rev}")
+                    return False
+
+            for i in ['.github', '.gitea', '.git']:
+                shutil.rmtree(os.path.join(target_new, i), ignore_errors=True)
+
+            old_cwd = os.getcwd()
+            os.chdir(copath)
+            try:
+                success = self.check_package_sources('_old', package_name, package_name)
+            finally:
+                os.chdir(old_cwd)
+
+        if success:
+            self.logger.info("Check source succeeded.")
+            return True
+
+        decline_msg = self.review_messages.get('declined', 'Check source validation failed.')
+        self.logger.error(f"Check source failed:\n{decline_msg}")
+        return False
+
 
 class CommandLineInterface(ReviewBot.CommandLineInterface):
 
@@ -920,12 +1137,41 @@ class CommandLineInterface(ReviewBot.CommandLineInterface):
 
         return parser
 
+    def postoptparse(self):
+        if any(arg == 'ci' for arg in sys.argv[1:]):
+            if self.options.scm_type == 'OSC':
+                self.options.scm_type = 'git'
+            if self.options.platform_type == 'OBS':
+                self.options.platform_type = 'GITEA'
+
+        ReviewBot.CommandLineInterface.postoptparse(self)
+
     def setup_checker(self):
         bot = ReviewBot.CommandLineInterface.setup_checker(self)
 
         bot.skip_add_reviews = self.options.skip_add_reviews
 
         return bot
+
+    @cmdln.option('-b', '--base', metavar="REV", help="Base/target git revision or branch (default: auto-detected or GITHUB_BASE_REF)")
+    @cmdln.option('--head', metavar="REV", help="Head/source git revision or branch (default: HEAD or GITHUB_HEAD_REF)")
+    @cmdln.option('-p', '--package', metavar="NAME", help="Package name (default: auto-detected from .spec or repository)")
+    @cmdln.option('--repo-dir', metavar="DIR", default=".", help="Path to git repository (default: current directory)")
+    @cmdln.option('--worktree', action="store_true", help="Use working tree files for head instead of git archive")
+    def do_ci(self, subcmd, opts, *args):
+        """${cmd_name}: check package changes in a local git repo or CI environment
+
+        ${cmd_usage}
+        ${cmd_option_list}
+        """
+        success = self.checker.check_ci(
+            repo_dir=opts.repo_dir,
+            base_rev=opts.base,
+            head_rev=opts.head,
+            package_name=opts.package,
+            use_worktree=opts.worktree
+        )
+        return 0 if success else 1
 
 
 if __name__ == "__main__":

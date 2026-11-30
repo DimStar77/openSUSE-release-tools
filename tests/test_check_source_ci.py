@@ -1,9 +1,11 @@
 import os
 import shutil
+import subprocess
 import tempfile
+import json
 import pytest
 import logging
-from check_source import CheckSource
+from check_source import CheckSource, CommandLineInterface
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures', 'packages')
 
@@ -166,3 +168,159 @@ def test_check_package_sources_unmentioned_patch(checker):
 
         assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is False
         assert "without this addition being mentioned in the changelog" in checker.review_messages['declined']
+
+
+def setup_git_repo(repo_dir, base_fixture='blowfish', branch='factory'):
+    """Helper to initialize a git repo with a base commit."""
+    subprocess.run(['git', 'init', '-b', branch, repo_dir], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(['git', '-C', repo_dir, 'config', 'user.name', 'CI Tester'], check=True)
+    subprocess.run(['git', '-C', repo_dir, 'config', 'user.email', 'ci@example.com'], check=True)
+    subprocess.run(['git', '-C', repo_dir, 'config', 'commit.gpgsign', 'false'], check=True)
+
+    # Copy base fixture files
+    for item in os.listdir(os.path.join(FIXTURES, base_fixture)):
+        s = os.path.join(FIXTURES, base_fixture, item)
+        d = os.path.join(repo_dir, item)
+        if os.path.isdir(s):
+            shutil.copytree(s, d)
+        else:
+            shutil.copy(s, d)
+
+    subprocess.run(['git', '-C', repo_dir, 'add', '.'], check=True)
+    subprocess.run(['git', '-C', repo_dir, 'commit', '--no-gpg-sign', '-m', 'Initial commit'], check=True)
+
+
+def test_check_ci_git_success(checker):
+    with tempfile.TemporaryDirectory() as repo_dir:
+        setup_git_repo(repo_dir, base_fixture='blowfish', branch='factory')
+
+        # Create branch and apply blowfish-with-patch-changes
+        subprocess.run(['git', '-C', repo_dir, 'checkout', '-b', 'update-pr'], check=True)
+        for item in os.listdir(os.path.join(FIXTURES, 'blowfish-with-patch-changes')):
+            s = os.path.join(FIXTURES, 'blowfish-with-patch-changes', item)
+            d = os.path.join(repo_dir, item)
+            if os.path.isdir(s):
+                if os.path.exists(d):
+                    shutil.rmtree(d)
+                shutil.copytree(s, d)
+            else:
+                shutil.copy(s, d)
+
+        subprocess.run(['git', '-C', repo_dir, 'add', '.'], check=True)
+        subprocess.run(['git', '-C', repo_dir, 'commit', '--no-gpg-sign', '-m', 'Add test.patch and update changelog'], check=True)
+
+        res = checker.check_ci(repo_dir=repo_dir, base_rev='factory', head_rev='HEAD', package_name='blowfish')
+        assert res is True
+
+
+def test_check_ci_git_failure(checker):
+    with tempfile.TemporaryDirectory() as repo_dir:
+        setup_git_repo(repo_dir, base_fixture='blowfish', branch='factory')
+
+        # Apply broken name fixture
+        subprocess.run(['git', '-C', repo_dir, 'checkout', '-b', 'broken-pr'], check=True)
+        for item in os.listdir(os.path.join(FIXTURES, 'blowfish-with-broken-name')):
+            s = os.path.join(FIXTURES, 'blowfish-with-broken-name', item)
+            d = os.path.join(repo_dir, item)
+            if os.path.isdir(s):
+                if os.path.exists(d):
+                    shutil.rmtree(d)
+                shutil.copytree(s, d)
+            else:
+                shutil.copy(s, d)
+
+        subprocess.run(['git', '-C', repo_dir, 'add', '.'], check=True)
+        subprocess.run(['git', '-C', repo_dir, 'commit', '--no-gpg-sign', '-m', 'Broken spec name'], check=True)
+
+        res = checker.check_ci(repo_dir=repo_dir, base_rev='factory', head_rev='HEAD', package_name='blowfish')
+        assert res is False
+
+
+def test_check_ci_env_detection(checker, monkeypatch):
+    with tempfile.TemporaryDirectory() as repo_dir:
+        setup_git_repo(repo_dir, base_fixture='blowfish', branch='factory')
+
+        subprocess.run(['git', '-C', repo_dir, 'checkout', '-b', 'pr-branch'], check=True)
+        for item in os.listdir(os.path.join(FIXTURES, 'blowfish-with-patch-changes')):
+            s = os.path.join(FIXTURES, 'blowfish-with-patch-changes', item)
+            d = os.path.join(repo_dir, item)
+            if os.path.isdir(s):
+                if os.path.exists(d):
+                    shutil.rmtree(d)
+                shutil.copytree(s, d)
+            else:
+                shutil.copy(s, d)
+        subprocess.run(['git', '-C', repo_dir, 'add', '.'], check=True)
+        subprocess.run(['git', '-C', repo_dir, 'commit', '--no-gpg-sign', '-m', 'Valid update'], check=True)
+
+        event_payload = {
+            "pull_request": {
+                "base": {"ref": "factory"},
+                "head": {"ref": "pr-branch"}
+            },
+            "repository": {
+                "name": "blowfish"
+            }
+        }
+        event_file = os.path.join(repo_dir, 'event.json')
+        with open(event_file, 'w') as f:
+            json.dump(event_payload, f)
+
+        monkeypatch.setenv("GITHUB_EVENT_PATH", event_file)
+
+        # Call check_ci with no base, head, or package specified - it should auto-detect all 3
+        res = checker.check_ci(repo_dir=repo_dir)
+        assert res is True
+
+
+def test_cli_do_ci():
+    cli = CommandLineInterface()
+    with tempfile.TemporaryDirectory() as repo_dir:
+        setup_git_repo(repo_dir, base_fixture='blowfish', branch='factory')
+
+        # Create branch with valid update
+        subprocess.run(['git', '-C', repo_dir, 'checkout', '-b', 'update-pr'], check=True)
+        for item in os.listdir(os.path.join(FIXTURES, 'blowfish-with-patch-changes')):
+            s = os.path.join(FIXTURES, 'blowfish-with-patch-changes', item)
+            d = os.path.join(repo_dir, item)
+            if os.path.isdir(s):
+                if os.path.exists(d):
+                    shutil.rmtree(d)
+                shutil.copytree(s, d)
+            else:
+                shutil.copy(s, d)
+        subprocess.run(['git', '-C', repo_dir, 'add', '.'], check=True)
+        subprocess.run(['git', '-C', repo_dir, 'commit', '--no-gpg-sign', '-m', 'Valid update'], check=True)
+
+        exit_code = cli.main(['check_source.py', 'ci', '--repo-dir', repo_dir, '--base', 'factory', '--package', 'blowfish'])
+        assert exit_code == 0
+
+
+def test_check_ci_new_package(checker):
+    with tempfile.TemporaryDirectory() as repo_dir:
+        # Single initial commit without any base branch
+        setup_git_repo(repo_dir, base_fixture='blowfish', branch='factory')
+        res = checker.check_ci(repo_dir=repo_dir, base_rev=None, head_rev='HEAD', package_name='blowfish')
+        assert res is True
+
+
+def test_check_ci_worktree(checker):
+    with tempfile.TemporaryDirectory() as repo_dir:
+        setup_git_repo(repo_dir, base_fixture='blowfish', branch='factory')
+
+        # Copy valid patch and changes into working tree without committing
+        for item in os.listdir(os.path.join(FIXTURES, 'blowfish-with-patch-changes')):
+            s = os.path.join(FIXTURES, 'blowfish-with-patch-changes', item)
+            d = os.path.join(repo_dir, item)
+            if os.path.isdir(s):
+                if os.path.exists(d):
+                    shutil.rmtree(d)
+                shutil.copytree(s, d)
+            else:
+                shutil.copy(s, d)
+
+        # Stage files so git ls-files sees them
+        subprocess.run(['git', '-C', repo_dir, 'add', '.'], check=True)
+
+        res = checker.check_ci(repo_dir=repo_dir, base_rev='factory', use_worktree=True, package_name='blowfish')
+        assert res is True
