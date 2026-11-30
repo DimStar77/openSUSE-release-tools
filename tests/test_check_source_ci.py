@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 import pytest
 import logging
@@ -78,3 +79,90 @@ def test_package_source_parse_local_with_macro(checker):
         info = checker.package_source_parse_local(tmpdir, target_package='my-macro-pkg')
         assert info['name'] == 'my-macro-pkg'
         assert info['version'] == '2.0'
+
+
+def test_check_package_sources_success(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        old_dir = os.path.join(tmpdir, '_old')
+        new_dir = os.path.join(tmpdir, 'blowfish')
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish'), old_dir)
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish-with-patch-changes'), new_dir)
+
+        assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is True
+
+
+def test_check_package_sources_wrong_name(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        old_dir = os.path.join(tmpdir, '_old')
+        new_dir = os.path.join(tmpdir, 'blowfish')
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish'), old_dir)
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish-with-broken-name'), new_dir)
+
+        assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is False
+        assert "A package submitted as blowfish has to build as 'Name: blowfish' - found Name 'suckfish'" in checker.review_messages['declined']
+
+
+def test_check_package_sources_remote_service(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        old_dir = os.path.join(tmpdir, '_old')
+        new_dir = os.path.join(tmpdir, 'blowfish')
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish'), old_dir)
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish-with-remote-service'), new_dir)
+
+        assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is False
+        assert "Services are only allowed if their mode is one of" in checker.review_messages['declined']
+
+
+def test_check_package_sources_bad_rpmlintrc(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        old_dir = os.path.join(tmpdir, '_old')
+        new_dir = os.path.join(tmpdir, 'blowfish')
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish'), old_dir)
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish-with-rpmlintrc'), new_dir)
+
+        assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is False
+        assert "cannot use setBadness" in checker.review_messages['declined']
+
+
+def test_check_package_sources_no_copyright(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        old_dir = os.path.join(tmpdir, '_old')
+        new_dir = os.path.join(tmpdir, 'blowfish')
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish'), old_dir)
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish-without-copyright'), new_dir)
+
+        assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is False
+        assert "does not appear to contain a Copyright comment" in checker.review_messages['declined']
+
+
+def test_check_package_sources_no_license(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        old_dir = os.path.join(tmpdir, '_old')
+        new_dir = os.path.join(tmpdir, 'blowfish')
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish'), old_dir)
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish-without-license'), new_dir)
+
+        assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is False
+        assert "does not appear to have a license" in checker.review_messages['declined']
+
+
+def test_check_package_sources_no_changelog_update(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        old_dir = os.path.join(tmpdir, '_old')
+        new_dir = os.path.join(tmpdir, 'blowfish')
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish'), old_dir)
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish-without-changes-update'), new_dir)
+
+        assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is False
+        assert "No changelog. Please use 'osc vc' to update the changes file(s)." in checker.review_messages['declined']
+
+
+def test_check_package_sources_unmentioned_patch(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        old_dir = os.path.join(tmpdir, '_old')
+        new_dir = os.path.join(tmpdir, 'blowfish')
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish'), old_dir)
+        shutil.copytree(os.path.join(FIXTURES, 'blowfish-with-patch'), new_dir)
+
+        assert checker.check_package_sources(old_dir=old_dir, new_dir=new_dir, target_package='blowfish') is False
+        assert "without this addition being mentioned in the changelog" in checker.review_messages['declined']

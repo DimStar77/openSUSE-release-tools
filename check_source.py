@@ -108,6 +108,56 @@ class CheckSource(ReviewBot.ReviewBot):
     def git_normalize(self, name):
         return name.replace('+', '_')
 
+    def check_package_sources(
+            self,
+            old_dir: str,
+            new_dir: str,
+            target_package: str,
+            new_info: Optional[dict] = None
+    ) -> Optional[bool]:
+        """Validate package sources between old_dir and new_dir."""
+        if new_info is None:
+            new_info = self.package_source_parse_local(new_dir, target_package)
+
+        filename = new_info.get('filename', '')
+        expected_name = target_package
+
+        if filename == '_preinstallimage':
+            expected_name = 'preinstallimage'
+        if not (filename.endswith('.kiwi') or filename == 'Dockerfile' or filename.endswith('mkosi.conf')) \
+           and self.git_normalize(new_info.get('name', '')) != self.git_normalize(expected_name):
+            self.review_messages['declined'] = (
+                f"A package submitted as {target_package} has to build as 'Name: {expected_name}' - found Name '{new_info.get('name')}'")
+            return False
+
+        if not self.check_service_file(new_dir):
+            return False
+
+        if not self.check_rpmlint(new_dir):
+            return False
+
+        specs = [os.path.basename(x) for x in glob.glob(os.path.join(new_dir, "*.spec"))]
+        if specs and not self.check_spec_policy(old_dir, new_dir, specs):
+            return False
+
+        if not self.run_source_validator(old_dir, new_dir):
+            return False
+
+        if specs and not self.detect_mentioned_patches(old_dir, new_dir, specs):
+            return False
+
+        if not self.check_urls(old_dir, new_dir, specs):
+            if self.platform_type == "OBS" and hasattr(self, 'request') and self.request:
+                # Keep review open
+                self.platform.change_review_state(req=self.request, newstate='new',
+                                                  by_group=self.review_group,
+                                                  by_user=self.review_user, message=self.review_messages['new'])
+                return None
+            return False
+
+        self.review_messages['accepted'] = 'Check script succeeded'
+        return True
+
     def _extract_spec_name_version(self, spec_path: str) -> Tuple[Optional[str], Optional[str]]:
         name = None
         version = None
@@ -372,46 +422,13 @@ class CheckSource(ReviewBot.ReviewBot):
         os.rename(source_package, target_package)
 
         new_info = self.package_source_parse(source_project, source_package, source_revision, target_package)
-        filename = new_info.get('filename', '')
-        expected_name = target_package
-
-        if filename == '_preinstallimage':
-            expected_name = 'preinstallimage'
-        if not (filename.endswith('.kiwi') or filename == 'Dockerfile' or filename.endswith('mkosi.conf')) \
-           and self.git_normalize(new_info['name']) != self.git_normalize(expected_name):
-            shutil.rmtree(copath)
-            self.review_messages['declined'] = (
-                f"A package submitted as {target_package} has to build as 'Name: {expected_name}' - found Name '{new_info['name']}'")
-            return False
-
-        if not self.check_service_file(target_package):
-            return False
-
-        if not self.check_rpmlint(target_package):
-            return False
-
-        specs = [os.path.basename(x) for x in glob.glob(os.path.join(target_package, "*.spec"))]
-        if specs and not self.check_spec_policy('_old', target_package, specs):
-            return False
-
-        if not self.run_source_validator('_old', target_package):
-            return False
-
-        if specs and not self.detect_mentioned_patches('_old', target_package, specs):
-            return False
-
-        if not self.check_urls('_old', target_package, specs):
-            if self.platform_type == "OBS":
-                # Keep review open
-                self.platform.change_review_state(req=self.request, newstate='new',
-                                                  by_group=self.review_group,
-                                                  by_user=self.review_user, message=self.review_messages['new'])
-                return None
-            else:
-                return False
-
+        ret = self.check_package_sources('_old', target_package, target_package, new_info=new_info)
         shutil.rmtree(copath)
-        self.review_messages['accepted'] = 'Check script succeeded'
+
+        if ret is None:
+            return None
+        if not ret:
+            return False
 
         if self.skip_add_reviews:
             return True
@@ -567,9 +584,10 @@ class CheckSource(ReviewBot.ReviewBot):
         new_package = False
         if self.platform_type == "GITEA":
             # On Gitea new package submission is an empty PR with no commits
-            if self.request.actions[0].src_rev == self.request.actions[0].tgt_rev:
-                new_package = True
-                self.logger.info("Empty PR; skipping changes_updated check")
+            if hasattr(self, 'request') and self.request and hasattr(self.request, 'actions') and self.request.actions:
+                if self.request.actions[0].src_rev == self.request.actions[0].tgt_rev:
+                    new_package = True
+                    self.logger.info("Empty PR; skipping changes_updated check")
 
         if not changes_updated and not new_package:
             self.review_messages['declined'] = "No changelog. Please use 'osc vc' to update the changes file(s)."
