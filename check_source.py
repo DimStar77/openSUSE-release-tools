@@ -682,7 +682,7 @@ class CheckSource(ReviewBot.ReviewBot):
     def run_source_validator(self, old, directory):
         scripts = glob.glob("/usr/lib/obs/service/source_validators/*")
         if not scripts:
-            raise RuntimeError.new('Missing source validator')
+            raise RuntimeError('Missing source validator')
         for script in scripts:
             if os.path.isdir(script):
                 continue
