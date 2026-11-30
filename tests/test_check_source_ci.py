@@ -322,3 +322,52 @@ def test_check_ci_worktree(checker):
         # Verify check_ci in worktree mode includes untracked files without git add
         res = checker.check_ci(repo_dir=repo_dir, base_rev='factory', use_worktree=True, package_name='blowfish')
         assert res is True
+
+
+def test_is_lfs_pointer(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        lfs_path = os.path.join(tmpdir, 'foo.tar.gz')
+        with open(lfs_path, 'w') as f:
+            f.write(
+                "version https://git-lfs.github.com/spec/v1\n"
+                "oid sha256:bc9f337c3a5c246c59eaf8472d6af0dc59c7f73971e0fc04dc10ddf346d88d12\n"
+                "size 5075529\n"
+            )
+        is_lfs, sha = checker._is_lfs_pointer(lfs_path)
+        assert is_lfs is True
+        assert sha == 'bc9f337c3a5c246c59eaf8472d6af0dc59c7f73971e0fc04dc10ddf346d88d12'
+
+        regular_path = os.path.join(tmpdir, 'regular.txt')
+        with open(regular_path, 'w') as f:
+            f.write("regular file content")
+        is_lfs, sha = checker._is_lfs_pointer(regular_path)
+        assert is_lfs is False
+        assert sha is None
+
+
+def test_verify_and_resolve_lfs_files(checker):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pkg_dir = os.path.join(tmpdir, 'pkg')
+        dl_dir = os.path.join(tmpdir, 'dl')
+        os.makedirs(pkg_dir)
+        os.makedirs(dl_dir)
+
+        content = b"my upstream archive content\n"
+        import hashlib
+        expected_sha = hashlib.sha256(content).hexdigest()
+
+        lfs_file = os.path.join(pkg_dir, 'archive.tar.gz')
+        with open(lfs_file, 'w') as f:
+            f.write(
+                f"version https://git-lfs.github.com/spec/v1\n"
+                f"oid sha256:{expected_sha}\n"
+                f"size {len(content)}\n"
+            )
+
+        dl_file = os.path.join(dl_dir, 'archive.tar.gz')
+        with open(dl_file, 'wb') as f:
+            f.write(content)
+
+        assert checker._verify_and_resolve_lfs_files(pkg_dir, dl_dir) is True
+        with open(lfs_file, 'rb') as f:
+            assert f.read() == content

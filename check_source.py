@@ -805,13 +805,65 @@ class CheckSource(ReviewBot.ReviewBot):
 
         return True
 
+    @staticmethod
+    def _is_lfs_pointer(filepath: str) -> Tuple[bool, Optional[str]]:
+        if not os.path.isfile(filepath) or os.path.getsize(filepath) > 1024:
+            return False, None
+        try:
+            with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+            m = re.search(r'version https://git-lfs\.github\.com/spec/v1.*oid sha256:([0-9a-f]{64})', content, re.DOTALL)
+            if m:
+                return True, m.group(1)
+        except OSError:
+            pass
+        return False, None
+
+    def _verify_and_resolve_lfs_files(self, directory: str, downloaded_dir: str) -> bool:
+        """Verify downloaded files against Git LFS pointers in directory, replacing pointers on match."""
+        lfs_files = {}
+        for fname in os.listdir(directory):
+            fpath = os.path.join(directory, fname)
+            is_lfs, expected_sha = self._is_lfs_pointer(fpath)
+            if is_lfs:
+                lfs_files[fname] = expected_sha
+
+        if not lfs_files:
+            return False
+
+        all_matched = True
+        for fname, expected_sha in lfs_files.items():
+            downloaded = os.path.join(downloaded_dir, fname)
+            if os.path.exists(downloaded):
+                import hashlib
+                with open(downloaded, 'rb') as f:
+                    actual_sha = hashlib.sha256(f.read()).hexdigest()
+                if actual_sha.lower() == expected_sha.lower():
+                    self.logger.info(f"Verified Git LFS pointer '{fname}' against downloaded upstream source.")
+                    shutil.copy2(downloaded, os.path.join(directory, fname))
+                else:
+                    self.logger.error(
+                        f"Checksum mismatch for Git LFS file '{fname}': upstream {actual_sha} != committed {expected_sha}"
+                    )
+                    all_matched = False
+            else:
+                all_matched = False
+
+        return all_matched
+
     def check_urls(self, old, directory, specs):
         oldcwd = os.getcwd()
+        abs_dir = os.path.abspath(directory)
         with tempfile.TemporaryDirectory() as tmpdir:
-            os.chdir(directory)
+            os.chdir(abs_dir)
             res = subprocess.run(["/usr/lib/obs/service/download_files", "--enforceupstream",
                                   "yes", "--enforcelocal", "yes", "--outdir", tmpdir], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if res.returncode:
+                # If download_files failed, check if the discrepancies were due to Git LFS pointer files
+                if self._verify_and_resolve_lfs_files(abs_dir, tmpdir):
+                    os.chdir(oldcwd)
+                    return True
+
                 if self.platform_type == "OBS":
                     prefix = "Source URLs are not valid. Try `osc service runall download_files`.\n"
                 else:
