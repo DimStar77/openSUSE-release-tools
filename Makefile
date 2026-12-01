@@ -5,7 +5,7 @@ include Makefile.common
 pkgdata_BINS = $(shell find * -maxdepth 0 -executable -type f)
 pkgdata_SCRIPTS=$(wildcard *.py *.pl *.sh)
 pkgdata_SCRIPTS+=findfileconflicts publish_distro generate-release-packages verify-build-and-generatelists gocd/verify-repo-built-successful.py
-pkgdata_DATA+=bs_copy metrics osclib pkglistgen staginginstallchecker $(wildcard *.pm *.testcase)
+pkgdata_DATA+=bs_copy metrics osclib pkglistgen staginginstallchecker plat scm $(wildcard *.pm *.testcase)
 VERSION = "build-$(shell date +%F)"
 
 all:
